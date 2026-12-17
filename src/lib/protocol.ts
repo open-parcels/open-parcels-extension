@@ -126,19 +126,44 @@ export function isValidRedirectPrefix(value: string): boolean {
 }
 
 /**
- * Rule 2 plus a sanity guard: a prefix the sign-in address itself already starts with would
- * "capture" the carrier's sign-in page on first load.
+ * Rule 2 plus two guards: a prefix the sign-in address itself already starts with would "capture"
+ * the carrier's sign-in page on first load, and `resumeUrl` must stay on the sign-in host, since
+ * it is not part of what the user approves (AU-7-2).
  */
 export function validateCapture(message: CaptureFromPage): boolean {
-  if (!isHttpsUrl(message.url)) return false;
-  if (message.resumeUrl !== null && !isHttpsUrl(message.resumeUrl)) return false;
+  const url = parseHttpUrl(message.url, true);
+  if (url === null) return false;
+  if (message.resumeUrl !== null && parseHttpUrl(message.resumeUrl, true)?.host !== url.host) return false;
   if (!isValidRedirectPrefix(message.redirectPrefix)) return false;
   return !matchesPrefix(message.url, message.redirectPrefix);
 }
 
-/** Rule 4: the address starts with redirectPrefix. Plain string comparison, scheme case-insensitive. */
+/**
+ * http(s) prefixes (AU-7-3): the address must have exactly the prefix's origin, and its path must
+ * continue the prefix's path at a boundary (`/`, `?`, `#` or the end), so `https://app.example`
+ * never matches `https://app.example.evil.test` and `/callback` never matches `/callback-other`.
+ * Once the prefix reaches into the query or fragment, the rest is a plain string comparison.
+ */
+function matchesHttpPrefix(address: string, prefix: URL): boolean {
+  const url = parseHttpUrl(address, false);
+  if (url?.origin !== prefix.origin) return false;
+  const want = prefix.pathname + prefix.search + prefix.hash;
+  const have = url.pathname + url.search + url.hash;
+  if (!have.startsWith(want)) return false;
+  if (want.endsWith("/") || prefix.search.length > 0 || prefix.hash.length > 0) return true;
+  const next = have.charAt(want.length);
+  return next === "" || next === "/" || next === "?" || next === "#";
+}
+
+/**
+ * Rule 4: the address starts with redirectPrefix. http(s) prefixes compare origin and path
+ * boundaries (see matchesHttpPrefix); custom schemes compare as plain strings, scheme
+ * case-insensitive.
+ */
 export function matchesPrefix(address: string | undefined, prefix: string): boolean {
   if (address === undefined || address.length === 0) return false;
+  const httpPrefix = /^https?:/i.test(prefix) ? parseHttpUrl(prefix, false) : null;
+  if (httpPrefix !== null) return matchesHttpPrefix(address, httpPrefix);
   if (address.startsWith(prefix)) return true;
   const colon = prefix.indexOf(":");
   return (

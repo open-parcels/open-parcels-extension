@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ALARM_PREFIX, APPROVAL_TIMEOUT_MS, DENY_COOLDOWN_MS, requestKey } from "../src/lib/captures.js";
+import { ALARM_PREFIX, APPROVAL_TIMEOUT_MS, CaptureManager, DENY_COOLDOWN_MS, requestKey } from "../src/lib/captures.js";
 import { CAPTURE_TIMEOUT_MS } from "../src/lib/protocol.js";
 import { FakeBrowser, PAGE, PAGE_ORIGIN, capture } from "./fakes.js";
 
@@ -237,8 +237,42 @@ describe("capture and delivery", () => {
     const resumeUrl = "https://login.carrier.example.invalid/resume";
     await manager.capture(PAGE, true, capture({ resumeUrl }));
     await manager.approvalResult(approvalId(fake), "once", true);
+    expect(await manager.wantsResume(signInTab(fake))).toBe(true);
     for (let i = 0; i < 5; i += 1) await manager.resume(signInTab(fake));
     expect(fake.navigations.filter((item) => item.url === resumeUrl)).toHaveLength(3);
+    expect(await manager.wantsResume(signInTab(fake))).toBe(false);
+  });
+
+  it("AU-7-1: never wants a resume without resumeUrl (the provider did not opt in)", async () => {
+    const fake = new FakeBrowser();
+    const manager = await started(fake);
+    expect(await manager.wantsResume(signInTab(fake))).toBe(false);
+    await manager.resume(signInTab(fake));
+    expect(fake.navigations).toHaveLength(1);
+  });
+});
+
+describe("AU-7-4: Always allow persists before the sign-in window opens", () => {
+  it("a worker stopped while the window opens still knows the request and times it out", async () => {
+    const fake = new FakeBrowser();
+    const manager = fake.manager();
+    await manager.capture(PAGE, true, capture());
+    await manager.approvalResult(approvalId(fake), "always", true);
+    fake.hostAccess.add("https://login.carrier.example.invalid/*");
+    await manager.observe(signInTab(fake), CODE_URL);
+    fake.posted = [];
+
+    // The worker stops while openSignIn() is pending: the promise never settles.
+    const stopped = fake.deps();
+    stopped.openSignIn = () => new Promise(() => undefined);
+    void new CaptureManager(stopped).capture(PAGE, true, capture({ requestId: "r2" }));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const key = ALARM_PREFIX + requestKey(PAGE.tabId, "r2");
+    expect(fake.alarms.get(key)).toBe(fake.time + CAPTURE_TIMEOUT_MS);
+    fake.time += CAPTURE_TIMEOUT_MS + 1;
+    await fake.manager().alarm();
+    expect(fake.messages()).toEqual([{ source: "open-parcels-extension", type: "cancelled", requestId: "r2", reason: "timeout" }]);
   });
 });
 
@@ -247,7 +281,6 @@ describe("service-worker restarts (EX-006)", () => {
     const fake = new FakeBrowser();
     await started(fake);
     const restarted = fake.manager();
-    expect(await restarted.isWatching(signInTab(fake))).toBe(true);
     await restarted.observe(signInTab(fake), CODE_URL);
     expect(fake.messages()).toEqual([{ source: "open-parcels-extension", type: "captured", requestId: "r1", url: CODE_URL }]);
   });

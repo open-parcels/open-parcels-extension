@@ -48,7 +48,7 @@ in the open-parcels repository.
 | `webNavigation` | See main-frame navigations and failed navigations (custom schemes) in the sign-in tab; notice when the open-parcels tab navigates away (its request is then dropped). |
 | `webRequest` | See main-frame redirects (`onBeforeRedirect` → `redirectUrl`), the only place a refused `dhllogin://` redirect is reliably visible; detect the POST that triggers the resume rule. Observing only, no blocking. |
 | `alarms` | Sign-in and approval deadlines that survive a stopped service worker. |
-| `scripting` | Register the small page bridge for the addresses you enabled, and only those. |
+| `scripting` | Register the small page bridge for the addresses you enabled, and only those. For a resume (below), count the text and controls on the sign-in tab's page to see whether it is blank; nothing else is read. |
 | optional host permissions (`https://*/*`, `http://*/*`) | Nothing is granted at install. Enabling an open-parcels address asks for that address only; approving a sign-in asks for the carrier's sign-in host(s), so `webRequest` can see its redirects. Refusing the carrier hosts still works through `webNavigation`/`tabs`, but may miss custom-scheme redirects. |
 
 There is no content script on all sites: other pages cannot reach or even detect the extension.
@@ -137,7 +137,9 @@ Signing keys and store credentials stay with the owner; `release/` and `*.pem` a
 ## How a capture runs
 
 1. On an enabled address the open-parcels page sends `capture` with the sign-in `url`, a
-   `redirectPrefix` and an optional `resumeUrl`. Only the active tab can start one; one request
+   `redirectPrefix` and an optional `resumeUrl` (same host as `url`, or `cancelled: invalid`).
+   An http(s) `redirectPrefix` matches only its exact origin, with the path continuing at `/`,
+   `?` or `#`. Only the active tab can start one; one request
    per tab and one open approval per address at a time (others get `cancelled: busy`).
 2. Unless you chose *Always allow* for this address, sign-in host and redirect target, a small
    window shows the page, the sign-in host it opens and the address it will receive, with
@@ -147,6 +149,10 @@ Signing keys and store credentials stay with the owner; `release/` and `*.pem` a
 3. The sign-in opens in its own popup window. The first address in that tab that starts with
    `redirectPrefix` closes the window and is sent back as `captured`, but only if the
    open-parcels tab still shows the address that asked; otherwise it is dropped.
+   Resume, only when the page sent `resumeUrl` (providers whose sign-in ends on a blank page):
+   3 seconds after a form POST in that tab, if the tab has not navigated since and its page is
+   blank (no text, no controls), the tab is sent to `resumeUrl`, at most 3 times. A second-factor,
+   error or consent page is never left this way.
 4. Closing the window → `cancelled: closed`; after 15 minutes → `cancelled: timeout`; a window
    that cannot be opened → `cancelled: error`. Reloading or leaving the open-parcels page, or
    revoking the address, ends the sign-in silently.

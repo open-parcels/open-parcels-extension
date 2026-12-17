@@ -8,10 +8,11 @@ import { CaptureManager, type Opened, type PageTarget } from "./lib/captures.js"
 import { ConsentStore } from "./lib/consent.js";
 import { log } from "./lib/log.js";
 import { OriginStore, normaliseOrigin, originPattern, originTrust } from "./lib/origins.js";
-import { RESUME_DELAY_MS, type ExtensionMessage, type PageMessage } from "./lib/protocol.js";
+import type { ExtensionMessage } from "./lib/protocol.js";
 import { syncBridge } from "./lib/registration.js";
-import { isResumeTrigger } from "./lib/resume.js";
-import { parseInternalMessage, type InternalMessage } from "./lib/runtime-messages.js";
+import { ResumeWatch, describePage, isPageSummary, type PageSummary } from "./lib/resume.js";
+import { originsLosingAccess, routeMessage, type RouterDeps } from "./lib/router.js";
+import type { InternalMessage } from "./lib/runtime-messages.js";
 
 const origins = new OriginStore(browser.storage.local);
 const consent = new ConsentStore(browser.storage.local, (pattern) => browser.permissions.contains({ origins: [pattern] }));
@@ -111,70 +112,63 @@ browser.runtime.onStartup.addListener(() => {
 });
 browser.permissions.onRemoved.addListener((removed) => {
   void (async () => {
-    const gone = new Set(removed.origins ?? []);
-    for (const origin of await origins.list()) {
-      if (gone.has(originPattern(origin))) await revokeOrigin(origin);
-    }
+    for (const origin of originsLosingAccess(await origins.list(), removed.origins ?? [])) await revokeOrigin(origin);
   })().catch(report("could not follow a removed permission"));
 });
 
-// ---- Messages --------------------------------------------------------------------------------
+// ---- Messages (trust gates in lib/router.ts) ---------------------------------------------------
 
-function fromExtensionPage(sender: Runtime.MessageSender): boolean {
-  return sender.id === browser.runtime.id && sender.url?.startsWith(browser.runtime.getURL("")) === true;
-}
-
-async function onPageMessage(message: PageMessage, sender: Runtime.MessageSender): Promise<void> {
-  const tab = sender.tab;
-  const origin = normaliseOrigin(sender.url ?? tab?.url ?? "");
-  if (tab?.id === undefined || origin === null || sender.frameId !== 0) return;
-  // The bridge matches scheme+host; the exact origin (port) must be enabled too.
-  if (!(await origins.isApproved(origin))) return;
-  const page: PageTarget = { tabId: tab.id, origin, documentId: sender.documentId ?? null };
-  if (message.type === "capture") await manager.capture(page, tab.active, message);
-  else if (message.type === "cancel") await manager.cancel(page.tabId, message.requestId);
-}
+const routerDeps: RouterDeps = {
+  extensionId: browser.runtime.id,
+  extensionBase: browser.runtime.getURL(""),
+  isApproved: (origin) => origins.isApproved(origin),
+  capture: (page, active, message) => manager.capture(page, active, message),
+  cancel: (tabId, requestId) => manager.cancel(tabId, requestId),
+  approvalResult: (approvalId, decision, hostsGranted) => manager.approvalResult(approvalId, decision, hostsGranted),
+  enableOrigin,
+  revokeOrigin,
+  onError: (what, error) => {
+    log.error(what, error);
+  },
+};
 
 browser.runtime.onMessage.addListener((raw: unknown, sender: Runtime.MessageSender) => {
-  const message = parseInternalMessage(raw);
-  if (message === null) return undefined;
-  if (message.kind === "page") {
-    onPageMessage(message.message, sender).catch(report("page message failed"));
-    return undefined;
-  }
-  if (!fromExtensionPage(sender)) return undefined;
-  if (message.kind === "approval-result") {
-    manager
-      .approvalResult(message.approvalId, message.decision, message.hostsGranted)
-      .catch(report("approval failed"));
-  } else if (message.kind === "enable-origin") {
-    enableOrigin(message.origin, message.tabId).catch(report("could not enable the origin"));
-  } else if (message.kind === "revoke-origin") {
-    revokeOrigin(message.origin).catch(report("could not revoke the origin"));
-  }
+  void routeMessage(raw, sender, routerDeps);
   return undefined;
 });
 
 // ---- Watching the sign-in tab (rule 4), main frame only (EX-008) ------------------------------
 
 const filter: WebRequest.RequestFilter = { urls: ["<all_urls>"], types: ["main_frame"] };
-const resumeTimers = new Map<number, ReturnType<typeof setTimeout>>();
 
 function observe(tabId: number, address: string | undefined): void {
   if (tabId >= 0) manager.observe(tabId, address).catch(report("observe failed"));
 }
 
-function armResume(tabId: number): void {
-  // Short in-memory timer: the worker stays alive for it, and a lost one only skips a resume.
-  clearTimeout(resumeTimers.get(tabId));
-  resumeTimers.set(
-    tabId,
-    setTimeout(() => {
-      resumeTimers.delete(tabId);
-      manager.resume(tabId).catch(report("resume failed"));
-    }, RESUME_DELAY_MS),
-  );
+/** The sign-in tab's top document; null without host access or when the tab is gone. */
+async function describeTab(tabId: number): Promise<PageSummary | null> {
+  try {
+    const [result] = await browser.scripting.executeScript({ target: { tabId, frameIds: [0] }, func: describePage });
+    return isPageSummary(result?.result) ? result.result : null;
+  } catch (error) {
+    log.debug("could not look at the sign-in page", error);
+    return null;
+  }
 }
+
+// Rule 5 (lib/resume.ts): only for providers that sent resumeUrl, only on a blank dead end.
+const resumeWatch = new ResumeWatch({
+  schedule: (run, delayMs) => setTimeout(run, delayMs),
+  unschedule: (handle) => {
+    clearTimeout(handle as ReturnType<typeof setTimeout>);
+  },
+  wantsResume: (tabId) => manager.wantsResume(tabId),
+  describe: describeTab,
+  resume: (tabId) => manager.resume(tabId),
+  onError: (what, error) => {
+    log.error(what, error);
+  },
+});
 
 browser.webRequest.onBeforeRedirect.addListener((details) => {
   observe(details.tabId, details.redirectUrl);
@@ -183,18 +177,13 @@ browser.webRequest.onBeforeRequest.addListener((details) => {
   observe(details.tabId, details.url);
 }, filter);
 browser.webRequest.onCompleted.addListener((details) => {
-  const tabId = details.tabId;
-  if (tabId < 0 || !isResumeTrigger(details)) return;
-  manager
-    .isWatching(tabId)
-    .then((watching) => {
-      if (watching) armResume(tabId);
-    })
-    .catch(report("resume check failed"));
+  resumeWatch.requestCompleted(details);
 }, filter);
 
 browser.webNavigation.onBeforeNavigate.addListener((details) => {
-  if (details.frameId === 0) observe(details.tabId, details.url);
+  if (details.frameId !== 0) return;
+  resumeWatch.navigationStarted(details.tabId);
+  observe(details.tabId, details.url);
 });
 browser.webNavigation.onErrorOccurred.addListener((details) => {
   if (details.frameId === 0) observe(details.tabId, details.url);
@@ -209,8 +198,7 @@ browser.webNavigation.onCommitted.addListener((details) => {
   if (details.frameId === 0) manager.pageCommitted(details.tabId).catch(report("navigation cleanup failed"));
 });
 browser.tabs.onRemoved.addListener((tabId) => {
-  clearTimeout(resumeTimers.get(tabId));
-  resumeTimers.delete(tabId);
+  resumeWatch.tabRemoved(tabId);
   manager.tabRemoved(tabId).catch(report("tab cleanup failed"));
 });
 browser.windows.onRemoved.addListener((windowId) => {

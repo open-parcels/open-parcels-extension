@@ -61,6 +61,13 @@ describe("validateCapture", () => {
     expect(validateCapture(capture({ resumeUrl: "" }))).toBe(false);
   });
 
+  it("AU-7-2: refuses a resumeUrl on another host than the sign-in address", () => {
+    expect(validateCapture(capture({ resumeUrl: "https://login.carrier.example.invalid.evil.test/" }))).toBe(false);
+    expect(validateCapture(capture({ resumeUrl: "https://evil.example.invalid/login" }))).toBe(false);
+    expect(validateCapture(capture({ resumeUrl: "https://login.carrier.example.invalid:8443/" }))).toBe(false);
+    expect(validateCapture(capture({ resumeUrl: "https://LOGIN.carrier.example.invalid/authorize" }))).toBe(true);
+  });
+
   it("refuses a prefix the sign-in address itself matches", () => {
     expect(validateCapture(capture({ redirectPrefix: "https://login.carrier.example.invalid/" }))).toBe(false);
   });
@@ -98,13 +105,44 @@ describe("matchesPrefix", () => {
     expect(matchesPrefix(undefined, prefix)).toBe(false);
     expect(matchesPrefix("", prefix)).toBe(false);
   });
+
+  describe("AU-7-3: http(s) prefixes match on origin and path boundaries", () => {
+    it("a bare origin does not match a longer host", () => {
+      const bare = "https://app.example.invalid";
+      expect(matchesPrefix("https://app.example.invalid/cb?code=1", bare)).toBe(true);
+      expect(matchesPrefix("https://app.example.invalid?code=1", bare)).toBe(true);
+      expect(matchesPrefix("https://app.example.invalid.evil.test/cb?code=1", bare)).toBe(false);
+      expect(matchesPrefix("https://app.example.invalid:8443/cb", bare)).toBe(false);
+      expect(matchesPrefix("http://app.example.invalid/cb", bare)).toBe(false);
+    });
+    it("a path prefix continues only at /, ? or #", () => {
+      const path = "https://app.example.invalid/callback";
+      expect(matchesPrefix("https://app.example.invalid/callback", path)).toBe(true);
+      expect(matchesPrefix("https://app.example.invalid/callback?code=1", path)).toBe(true);
+      expect(matchesPrefix("https://app.example.invalid/callback#code=1", path)).toBe(true);
+      expect(matchesPrefix("https://app.example.invalid/callback/x", path)).toBe(true);
+      expect(matchesPrefix("HTTPS://APP.example.invalid/callback?code=1", path)).toBe(true);
+      expect(matchesPrefix("https://app.example.invalid/callback-other?code=1", path)).toBe(false);
+    });
+    it("a prefix ending in / or carrying a query compares the rest as a string", () => {
+      expect(matchesPrefix("https://app.example.invalid/cb/done", "https://app.example.invalid/cb/")).toBe(true);
+      expect(matchesPrefix("https://app.example.invalid/cb?app=1&code=2", "https://app.example.invalid/cb?app=1")).toBe(true);
+      expect(matchesPrefix("https://app.example.invalid/cb?app=2", "https://app.example.invalid/cb?app=1")).toBe(false);
+    });
+    it("non-http addresses never match an http prefix", () => {
+      expect(matchesPrefix("carrierlogin://app.example.invalid/callback", "https://app.example.invalid/callback")).toBe(false);
+    });
+  });
 });
 
 describe("hostPermissionOrigins", () => {
   it("collects http(s) hosts, skipping custom schemes", () => {
     expect(
-      hostPermissionOrigins(capture({ resumeUrl: "https://resume.example.invalid/x" })),
-    ).toEqual(["https://login.carrier.example.invalid/*", "https://resume.example.invalid/*"]);
+      hostPermissionOrigins(capture({ resumeUrl: "https://login.carrier.example.invalid/x" })),
+    ).toEqual(["https://login.carrier.example.invalid/*"]);
+    expect(
+      hostPermissionOrigins(capture({ redirectPrefix: "https://app.example.invalid/cb" })),
+    ).toEqual(["https://login.carrier.example.invalid/*", "https://app.example.invalid/*"]);
   });
 });
 

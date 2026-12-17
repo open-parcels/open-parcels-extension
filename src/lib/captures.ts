@@ -191,12 +191,15 @@ export class CaptureManager {
     });
   }
 
-  /** Whether `tabId` is a sign-in tab being watched (to arm the resume timer). */
-  isWatching(tabId: number): Promise<boolean> {
-    return this.queue.run(async () => (await this.signInRequest(tabId)) !== undefined);
+  /** Whether `tabId` is a watched sign-in tab whose provider opted into resume, with tries left. */
+  wantsResume(tabId: number): Promise<boolean> {
+    return this.queue.run(async () => {
+      const request = await this.signInRequest(tabId);
+      return request !== undefined && resumeTarget({ resumeUrl: request.capture.resumeUrl, resumes: request.resumes }) !== null;
+    });
   }
 
-  /** Rule 5: navigate a sign-in tab that went blank back to resumeUrl. */
+  /** Rule 5: navigate a sign-in tab that went blank back to resumeUrl (lib/resume.ts decides when). */
   resume(tabId: number): Promise<void> {
     return this.queue.run(async () => {
       const request = await this.signInRequest(tabId);
@@ -328,6 +331,10 @@ export class CaptureManager {
   private async openSignIn(request: Request): Promise<void> {
     request.stage = "sign-in";
     request.deadline = this.deps.now() + CAPTURE_TIMEOUT_MS;
+    // Persist before the window exists (AU-7-4): a worker stopped while it opens still knows the
+    // request, and its alarm ends it with `timeout` instead of leaving the page waiting forever.
+    await this.persist();
+    await this.deps.setAlarm(ALARM_PREFIX + request.key, request.deadline);
     let opened: Opened;
     try {
       opened = await this.deps.openSignIn();
@@ -344,7 +351,6 @@ export class CaptureManager {
       return;
     }
     await this.persist();
-    await this.deps.setAlarm(ALARM_PREFIX + request.key, request.deadline);
     try {
       await this.deps.navigate(tabId, request.capture.url);
     } catch (error) {
